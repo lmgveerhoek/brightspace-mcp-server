@@ -2,52 +2,83 @@
  * Brightspace MCP Server
  * Copyright (c) 2026 Rohan Muppa. All rights reserved.
  * Licensed under MIT — see LICENSE file for details.
- *
- * Shared contract for institution-specific SSO flows and a factory that selects
- * the configured flow.
  */
 
 import type { Page } from "playwright";
-import type { AuthProvider } from "../types/index.js";
+import type { AppConfig } from "../types/index.js";
 import { PurdueSSOFlow } from "./purdue-sso.js";
-import { TudelftSSOFlow } from "./tudelft-sso.js";
+import { SunySSOFlow, isSunyBrightspace } from "./suny-sso.js";
+import { WesternSSOFlow, isWesternBrightspace } from "./western-sso.js";
+import { TudelftSSOFlow, isTUDelftBrightspace } from "./tudelft-sso.js";
+import { BrowserAuthError } from "../utils/errors.js";
+import { AUTH_COMMAND } from "../utils/commands.js";
+
+export type RequestMfaCode = () => Promise<string>;
+/** See PurdueSSOConfig.onMfaChallenge in purdue-sso.ts for the firing contract. */
+export type OnMfaChallenge = (number: string | null) => void;
+
+export class UnsupportedAuthenticationError extends BrowserAuthError {
+  readonly code = "AUTH_UNSUPPORTED";
+  constructor(message: string, cause?: Error) {
+    super(message, "sso_login", cause);
+    this.name = "UnsupportedAuthenticationError";
+  }
+}
+
+export class MfaApprovalError extends BrowserAuthError {
+  readonly code = "AUTH_MFA_FAILED";
+  /**
+   * The Entra number-match digits shown when the timeout hit, if any were
+   * seen. Already validated to 1-3 digits at the point it was scraped
+   * (see purdue-sso.ts readNumberMatch) — safe to surface verbatim.
+   */
+  readonly numberMatch?: string;
+  constructor(cause?: Error, numberMatch?: string) {
+    super(`MFA approval failed or timed out after 5 minutes. Run ${AUTH_COMMAND} to retry.`, "mfa_approval", cause);
+    this.name = "MfaApprovalError";
+    this.numberMatch = numberMatch;
+  }
+}
+
+/** The browser login sequence for one institution's identity provider. */
+export interface SSOFlow {
+  /** Pass known school and campus selectors without entering credentials. */
+  prepareLogin?(page: Page): Promise<void>;
+  /** Submit only the public account name so a saved IdP session can resume. */
+  identifyAccount?(page: Page): Promise<boolean>;
+  /** True when saved credentials allow an automated sign-in attempt. */
+  hasCredentials(): boolean;
+  /** Drive the supported automatic sign-in form, surfacing MFA in terminal logs. */
+  login(page: Page): Promise<boolean>;
+}
 
 /**
- * A school-specific SSO login flow. Implementations drive the browser to log in
- * and navigate the institution's identity provider (IdP).
+ * Pick the login sequence for the configured Brightspace host. Schools whose
+ * identity provider needs extra steps get their own handler here; everything
+ * else uses the default flow, which already covers the common Shibboleth,
+ * CAS, and Microsoft Entra forms.
  */
-export interface SSOFlow {
-  /** Whether username + password are available for automated entry. */
-  hasCredentials(): boolean;
+export function createSSOFlow(config: AppConfig, requestMfaCode?: RequestMfaCode, onMfaChallenge?: OnMfaChallenge): SSOFlow {
+  const credentials = {
+    username: config.username,
+    password: config.password,
+    baseUrl: config.baseUrl,
+    headless: config.headless,
+    requestMfaCode,
+    onMfaChallenge,
+  };
 
-  /**
-   * Whether the login flow requires the user to interact with the browser even
-   * when credentials are configured (e.g. a rotating TOTP code). Forces headed
-   * mode so the user can approve MFA / type a code.
-   */
-  requiresBrowserInteraction(): boolean;
-
-  /** Run the automated login flow. Returns true once on /d2l/home. */
-  login(page: Page): Promise<boolean>;
-
-  /** Run the manual login flow. Returns true once on /d2l/home. */
-  manualLogin(page: Page): Promise<boolean>;
-}
-
-export interface SSOFlowConfig {
-  username?: string;
-  password?: string;
-}
-
-/** Create the explicitly configured institution-specific SSO flow. */
-export function createSSOFlow(
-  provider: AuthProvider,
-  config: SSOFlowConfig,
-): SSOFlow {
-  switch (provider) {
-    case "tudelft":
-      return new TudelftSSOFlow(config);
-    case "purdue":
-      return new PurdueSSOFlow(config);
+  if (config.authProvider === "tudelft" || isTUDelftBrightspace(config.baseUrl)) {
+    return new TudelftSSOFlow(credentials);
   }
+
+  if (isSunyBrightspace(config.baseUrl)) {
+    return new SunySSOFlow({ ...credentials, campus: config.campus });
+  }
+
+  if (isWesternBrightspace(config.baseUrl)) {
+    return new WesternSSOFlow(credentials);
+  }
+
+  return new PurdueSSOFlow(credentials);
 }

@@ -6,6 +6,7 @@
 
 import type { TokenData } from "../types/index.js";
 import type { TokenManager } from "../auth/token-manager.js";
+import type { RetryConfig } from "./retry.js";
 
 // D2L API version information returned by /d2l/api/versions/
 export interface ApiVersions {
@@ -22,6 +23,7 @@ export interface CacheTTLs {
   assignments: number; // ms - 10 min (600_000)
   roster: number; // ms - 1 hour (3_600_000)
   profile: number; // ms - 1 hour (3_600_000)
+  calendar: number; // ms - 10 min (600_000)
 }
 
 // Default TTL values per user decision
@@ -33,6 +35,7 @@ export const DEFAULT_CACHE_TTLS: CacheTTLs = {
   assignments: 600_000, // 10 min
   roster: 3_600_000, // 1 hour
   profile: 3_600_000, // 1 hour
+  calendar: 600_000, // 10 min
 };
 
 // Token bucket rate limiter configuration
@@ -50,6 +53,8 @@ export interface D2LApiClientOptions {
   timeoutMs?: number; // default 30_000
   /** Called when auth is expired and retries are exhausted. Return true if re-auth succeeded. */
   onAuthExpired?: () => Promise<boolean>;
+  /** Backoff for 429, 5xx, and network failures. See retry.ts for defaults. */
+  retry?: RetryConfig;
 }
 
 // Re-export TokenData from shared types for convenience

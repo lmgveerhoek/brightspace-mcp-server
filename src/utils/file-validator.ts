@@ -5,8 +5,57 @@
  */
 
 import path from "node:path";
-import { fileTypeFromBuffer } from "file-type";
 import sanitizeFilename from "sanitize-filename";
+import { DownloadError } from "./download-errors.js";
+
+/**
+ * file-type reports every OLE2 Compound File Binary container as
+ * application/x-cfb. It does not read the CFB directory, so it cannot tell a
+ * .doc from a .xls from an .msi. The three legacy Office entries in
+ * ALLOWED_MIME_TYPES were therefore unreachable and every legacy Office
+ * download failed with a generic error.
+ *
+ * Allowing application/x-cfb outright is not the fix: .msi installers are the
+ * same container, and letting one through under a .doc name is exactly what a
+ * magic-byte allowlist exists to prevent. Reconcile against the declared
+ * extension instead, which admits the formats the allowlist already intended
+ * and still refuses everything else.
+ */
+// file-type v21 is ESM-only and costs ~50ms; defer the import to first use
+// since validateFileType is already async.
+let fileTypeFromBufferPromise: Promise<typeof import("file-type").fileTypeFromBuffer> | undefined;
+function getFileTypeFromBuffer() {
+  if (!fileTypeFromBufferPromise) {
+    fileTypeFromBufferPromise = import("file-type").then((m) => m.fileTypeFromBuffer);
+  }
+  return fileTypeFromBufferPromise;
+}
+
+const CFB_MIME = "application/x-cfb";
+const CFB_EXTENSION_MIMES: Record<string, string> = {
+  ".doc": "application/msword",
+  ".dot": "application/msword",
+  ".xls": "application/vnd.ms-excel",
+  ".xlt": "application/vnd.ms-excel",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pot": "application/vnd.ms-powerpoint",
+  ".pps": "application/vnd.ms-powerpoint",
+};
+
+/**
+ * The same dead-allowlist-entry problem as CFB, one format over.
+ *
+ * file-type has no SVG detector: an SVG carrying the usual `<?xml ...?>`
+ * prolog is reported as application/xml, which is not in the allowlist, so
+ * every ordinary .svg download failed and the image/svg+xml entry below was
+ * unreachable. Reconcile against the declared extension exactly as CFB does --
+ * that admits only the format the allowlist already intended and still refuses
+ * every other flavour of XML.
+ */
+const XML_MIME = "application/xml";
+const XML_EXTENSION_MIMES: Record<string, string> = {
+  ".svg": "image/svg+xml",
+};
 
 /**
  * Maximum file size for downloads (50 MB).
@@ -60,14 +109,21 @@ export function validateDownloadPath(
   baseDir: string,
   filename: string
 ): string {
-  // Decode URL-encoded characters
-  const decoded = decodeURIComponent(filename);
+  // A filename carrying a bare '%' (say "100% Final.doc") makes
+  // decodeURIComponent throw URIError. Brightspace supplies these names, so
+  // that is remote input, and the raw name is the right fallback.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(filename);
+  } catch {
+    decoded = filename;
+  }
 
   // Sanitize filename (removes path separators, null bytes, etc.)
   const sanitized = sanitizeFilename(decoded);
 
   if (!sanitized || sanitized.length === 0) {
-    throw new Error("Invalid filename after sanitization");
+    throw new DownloadError("badFilename", "Invalid filename after sanitization");
   }
 
   // Resolve full path
@@ -79,7 +135,7 @@ export function validateDownloadPath(
     !fullPath.startsWith(resolvedBase + path.sep) &&
     fullPath !== resolvedBase
   ) {
-    throw new Error("Path traversal detected");
+    throw new DownloadError("pathTraversal", "Path traversal detected");
   }
 
   return fullPath;
@@ -96,15 +152,48 @@ export function validateDownloadPath(
  */
 export async function validateFileType(
   buffer: Buffer,
-  allowedTypes: string[] = ALLOWED_MIME_TYPES
+  allowedTypes: string[] = ALLOWED_MIME_TYPES,
+  filename?: string
 ): Promise<{ mime: string; ext: string }> {
+  // An empty body is not a text file. It reaches here when a fetch was
+  // truncated or the server answered with nothing, and the UTF-8 fallback
+  // below would otherwise wave it through as text/plain and write a zero-byte
+  // file to disk under whatever name the download was given.
+  if (buffer.length === 0) {
+    throw new DownloadError("undetectableType", "File is empty (0 bytes)");
+  }
+
   // Try magic byte detection first
+  const fileTypeFromBuffer = await getFileTypeFromBuffer();
   const detected = await fileTypeFromBuffer(buffer);
 
   if (detected) {
+    if (detected.mime === XML_MIME) {
+      const ext = filename ? path.extname(filename).toLowerCase() : "";
+      const resolved = XML_EXTENSION_MIMES[ext];
+      if (resolved && allowedTypes.includes(resolved)) {
+        return { mime: resolved, ext: ext.slice(1) };
+      }
+      // Anything else falls through to the allowlist check, which refuses
+      // application/xml the way it always has.
+    }
+    if (detected.mime === CFB_MIME) {
+      const ext = filename ? path.extname(filename).toLowerCase() : "";
+      const resolved = CFB_EXTENSION_MIMES[ext];
+      if (resolved && allowedTypes.includes(resolved)) {
+        return { mime: resolved, ext: ext.slice(1) };
+      }
+      throw new DownloadError(
+        "unsupportedType",
+        `Compound File Binary with extension '${ext || "none"}' is not an allowed Office format`,
+        CFB_MIME
+      );
+    }
     if (!allowedTypes.includes(detected.mime)) {
-      throw new Error(
-        `File type '${detected.mime}' not allowed. Allowed types: ${allowedTypes.join(", ")}`
+      throw new DownloadError(
+        "unsupportedType",
+        `File type '${detected.mime}' not allowed`,
+        detected.mime
       );
     }
     return { mime: detected.mime, ext: detected.ext };
@@ -124,10 +213,18 @@ export async function validateFileType(
       const noBom =
         decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded;
       const head = noBom.trimStart().toLowerCase();
-      const isHtml =
-        head.startsWith("<!doctype html") || head.startsWith("<html");
-      const mime = isHtml ? "text/html" : "text/plain";
-      const ext = isHtml ? "html" : "txt";
+      let mime = "text/plain";
+      let ext = "txt";
+      if (head.startsWith("<!doctype html") || head.startsWith("<html")) {
+        mime = "text/html";
+        ext = "html";
+      } else if (head.startsWith("<svg") || head.startsWith("<!doctype svg")) {
+        // An SVG without the XML prolog reaches the fallback instead of being
+        // detected. Naming it text/plain told the caller the wrong type for a
+        // file the allowlist has an entry for.
+        mime = "image/svg+xml";
+        ext = "svg";
+      }
 
       if (allowedTypes.includes(mime)) {
         return { mime, ext };
@@ -135,7 +232,8 @@ export async function validateFileType(
     }
   }
 
-  throw new Error(
+  throw new DownloadError(
+    "undetectableType",
     "Could not determine file type or type not allowed"
   );
 }
@@ -159,17 +257,47 @@ export function validateContentId(id: unknown): number {
 }
 
 /**
- * Validate URL starts with expected D2L base URL.
+ * Validate a URL belongs to the expected D2L origin.
  * Prevents SSRF attacks via user-controlled URLs.
+ *
+ * A plain string prefix test is not enough: "https://purdue.brightspace.com"
+ * is a prefix of "https://purdue.brightspace.com.attacker.example/steal", so
+ * an attacker registering a hostname that starts with the school's own passes
+ * it. Compare parsed origins instead, and require any expected path prefix to
+ * end on a "/" so /d2lXXX cannot satisfy a prefix of /d2l.
  *
  * @param url - URL to validate
  * @param expectedBaseUrl - Expected D2L base URL (e.g., "https://purdue.brightspace.com")
  * @throws Error if URL doesn't match expected base
  */
 export function validateBaseUrl(url: string, expectedBaseUrl: string): void {
-  if (!url.startsWith(expectedBaseUrl)) {
+  const reject = (): never => {
     throw new Error(
       `URL must start with ${expectedBaseUrl}, got: ${url.substring(0, 50)}...`
     );
+  };
+
+  let target: URL;
+  let expected: URL;
+  try {
+    target = new URL(url);
+    expected = new URL(expectedBaseUrl);
+  } catch {
+    return reject();
+  }
+
+  // Opaque origins serialize to "null", so two unrelated file: or data: URLs
+  // would compare equal. Only a real, comparable origin counts.
+  if (target.origin === "null" || target.origin !== expected.origin) {
+    return reject();
+  }
+
+  const basePath = expected.pathname.replace(/\/+$/, "");
+  if (
+    basePath &&
+    target.pathname !== basePath &&
+    !target.pathname.startsWith(`${basePath}/`)
+  ) {
+    return reject();
   }
 }

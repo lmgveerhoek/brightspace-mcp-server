@@ -9,7 +9,9 @@ import { D2LApiClient, DEFAULT_CACHE_TTLS } from "../api/index.js";
 import { GetCourseContentSchema } from "./schemas.js";
 import { toolResponse, sanitizeError } from "./tool-helpers.js";
 import { convertHtmlToMarkdown } from "../utils/html-converter.js";
+import { matchesModifiedSince } from "../utils/modified-since.js";
 import { log } from "../utils/logger.js";
+import { contentAvailability } from "./content-availability.js";
 
 // D2L Content API response type
 interface ContentObject {
@@ -69,6 +71,13 @@ function matchesTypeFilter(item: ContentObject, filter: string): boolean {
 }
 
 /**
+ * How deep the tree builder will descend when the caller names no maxDepth.
+ * A module structure that lists itself is a cycle, and without a ceiling the
+ * recursion would never come back.
+ */
+const MAX_CONTENT_DEPTH = 12;
+
+/**
  * Recursively build the content tree with progress tracking.
  */
 async function buildContentTree(
@@ -81,50 +90,40 @@ async function buildContentTree(
   currentDepth: number = 0,
 ): Promise<any[]> {
   const tree = [];
+  const depthLimit = Math.min(maxDepth ?? MAX_CONTENT_DEPTH, MAX_CONTENT_DEPTH);
 
   for (const item of modules) {
     if (item.Type === 0) {
-      // Module — fetch children recursively (unless maxDepth reached)
+      // Module: fetch children recursively (unless the depth limit is reached)
       let processedChildren: any[] = [];
 
-      if (maxDepth === undefined || currentDepth < maxDepth) {
-        let children: ContentObject[] = [];
+      if (currentDepth < depthLimit) {
+        // The parent listing already embeds this module's immediate children
+        // in Structure. The dedicated endpoint is still asked first because it
+        // is the authoritative copy, but a module whose structure call fails —
+        // or answers with something that is not an array — must fall back to
+        // what the parent already handed us. Falling through to an empty list
+        // made a locked or erroring module look like an empty one, and under a
+        // typeFilter it dropped the module from the tree with no trace.
+        let children: ContentObject[] | null = null;
         try {
           children = await apiClient.get<ContentObject[]>(
             apiClient.le(courseId, `/content/modules/${item.Id}/structure/`),
             { ttl: DEFAULT_CACHE_TTLS.courseContent }
           );
         } catch (e) {
-          log('DEBUG', `Failed to fetch children for module ${item.Id}: skipping`);
+          log('DEBUG', `Failed to fetch children for module ${item.Id}: falling back to the embedded structure`);
+        }
+
+        if (!Array.isArray(children)) {
+          children = Array.isArray(item.Structure) ? item.Structure : [];
         }
 
         processedChildren = await buildContentTree(
           apiClient, courseId, children, progressMap, typeFilter, maxDepth, currentDepth + 1
         );
-      }
-
-      // Calculate module availability
-      const moduleStartDate = item.ModuleStartDate ?? item.StartDate ?? null;
-      const moduleEndDate = item.ModuleEndDate ?? item.EndDate ?? null;
-      const now = new Date();
-      const moduleNotStarted = moduleStartDate ? new Date(moduleStartDate) > now : false;
-      const moduleEnded = moduleEndDate ? new Date(moduleEndDate) < now : false;
-      const isModuleAvailable = !item.IsHidden && !item.IsLocked && !moduleNotStarted && !moduleEnded;
-
-      let moduleAvailabilityStatus = "available";
-      let moduleAvailabilityMessage: string | null = null;
-      if (item.IsHidden) {
-        moduleAvailabilityStatus = "hidden";
-        moduleAvailabilityMessage = "Verborgen door docent";
-      } else if (item.IsLocked) {
-        moduleAvailabilityStatus = "locked";
-        moduleAvailabilityMessage = "Vergrendeld door docent";
-      } else if (moduleNotStarted) {
-        moduleAvailabilityStatus = "not_yet_open";
-        moduleAvailabilityMessage = `Nog niet beschikbaar (beschikbaar vanaf ${moduleStartDate})`;
-      } else if (moduleEnded) {
-        moduleAvailabilityStatus = "ended";
-        moduleAvailabilityMessage = `Niet meer beschikbaar (gesloten sinds ${moduleEndDate})`;
+      } else if (currentDepth >= MAX_CONTENT_DEPTH) {
+        log('DEBUG', `Content depth ceiling of ${MAX_CONTENT_DEPTH} reached at module ${item.Id}: not descending further`);
       }
 
       // Only include module if it has matching children (or filter is 'all')
@@ -134,14 +133,11 @@ async function buildContentTree(
           id: item.Id,
           title: item.Title,
           description: item.Description?.Text ?? null,
-          dueDate: item.ModuleDueDate ?? null,
-          isHidden: item.IsHidden,
-          isLocked: item.IsLocked,
-          isAvailable: isModuleAvailable,
-          availabilityStatus: moduleAvailabilityStatus,
-          availabilityMessage: moduleAvailabilityMessage,
-          startDate: moduleStartDate,
-          endDate: moduleEndDate,
+          ...(item.ModuleDueDate ? { dueDate: item.ModuleDueDate } : {}),
+          ...(item.IsHidden ? { isHidden: item.IsHidden } : {}),
+          ...(item.IsLocked ? { isLocked: item.IsLocked } : {}),
+          ...contentAvailability(item),
+          lastModified: item.LastModifiedDate ?? null,
           children: processedChildren,
         });
       }
@@ -156,44 +152,18 @@ async function buildContentTree(
 
       const topicProgress = progressMap.get(item.Id);
 
-      const startDate = item.StartDate ?? null;
-      const endDate = item.EndDate ?? null;
-      const now = new Date();
-      const notStarted = startDate ? new Date(startDate) > now : false;
-      const ended = endDate ? new Date(endDate) < now : false;
-      const isAvailable = !item.IsHidden && !item.IsLocked && !notStarted && !ended;
-
-      let availabilityStatus = "available";
-      let availabilityMessage: string | null = null;
-      if (item.IsHidden) {
-        availabilityStatus = "hidden";
-        availabilityMessage = "Verborgen door docent";
-      } else if (item.IsLocked) {
-        availabilityStatus = "locked";
-        availabilityMessage = "Vergrendeld door docent";
-      } else if (notStarted) {
-        availabilityStatus = "not_yet_open";
-        availabilityMessage = `Nog niet beschikbaar gesteld door de docent (beschikbaar vanaf ${startDate})`;
-      } else if (ended) {
-        availabilityStatus = "ended";
-        availabilityMessage = `Niet meer beschikbaar (gesloten sinds ${endDate})`;
-      }
-
       const topic: any = {
         type: 'topic',
         topicType,
         id: item.Id,
         title: item.Title,
-        isHidden: item.IsHidden,
-        isLocked: item.IsLocked,
-        isAvailable,
-        availabilityStatus,
-        availabilityMessage,
-        startDate,
-        endDate,
-        dueDate: item.DueDate ?? null,
+        ...(item.IsHidden ? { isHidden: item.IsHidden } : {}),
+        ...(item.IsLocked ? { isLocked: item.IsLocked } : {}),
+        ...contentAvailability(item),
+        ...(item.DueDate ? { dueDate: item.DueDate } : {}),
+        lastModified: item.LastModifiedDate ?? null,
         isCompleted: topicProgress?.IsRead ?? false,
-        completedDate: topicProgress?.DateCompleted ?? null,
+        ...(topicProgress?.DateCompleted ? { completedDate: topicProgress.DateCompleted } : {}),
       };
 
       // Add type-specific content
@@ -208,7 +178,7 @@ async function buildContentTree(
 
       // HTML content — include body converted to markdown
       if (item.Description?.Html) {
-        topic.content = convertHtmlToMarkdown(item.Description.Html);
+        topic.content = convertHtmlToMarkdown(item.Description.Html).markdown;
       }
 
       tree.push(topic);
@@ -216,6 +186,32 @@ async function buildContentTree(
   }
 
   return tree;
+}
+
+/**
+ * Filter a content tree to items modified at or after cutoff.
+ *
+ * A module is kept when its own timestamp matches OR any descendant matched
+ * (even with zero matching children after recursion) — a matched topic with
+ * no surrounding module would be a result with no context, which is the
+ * failure mode #34 called out.
+ */
+function filterTreeByModifiedSince(tree: any[], cutoff: Date): any[] {
+  const result: any[] = [];
+  for (const item of tree) {
+    if (item.type === 'topic') {
+      if (matchesModifiedSince(item.lastModified, cutoff)) {
+        result.push(item);
+      }
+    } else if (item.type === 'module') {
+      const filteredChildren = filterTreeByModifiedSince(item.children ?? [], cutoff);
+      const moduleMatches = matchesModifiedSince(item.lastModified, cutoff);
+      if (moduleMatches || filteredChildren.length > 0) {
+        result.push({ ...item, children: filteredChildren });
+      }
+    }
+  }
+  return result;
 }
 
 /**
@@ -269,7 +265,7 @@ export function registerGetCourseContent(
         log("DEBUG", "get_course_content tool called", { args });
 
         // Parse and validate input
-        const { courseId, typeFilter = 'all', moduleTitle, maxDepth } = GetCourseContentSchema.parse(args);
+        const { courseId, typeFilter = 'all', moduleTitle, maxDepth, modifiedSince } = GetCourseContentSchema.parse(args);
 
         // Fetch root modules
         let rootModules = await apiClient.get<ContentObject[]>(
@@ -306,7 +302,7 @@ export function registerGetCourseContent(
         }
 
         // Recursively build content tree
-        const contentTree = await buildContentTree(
+        let contentTree = await buildContentTree(
           apiClient,
           courseId,
           rootModules,
@@ -314,6 +310,17 @@ export function registerGetCourseContent(
           typeFilter,
           maxDepth
         );
+
+        // Apply modifiedSince filter, if requested, after the tree is built:
+        // a module's own timestamp may not change when a child topic does, so
+        // filtering has to see the whole tree to know which modules to keep.
+        let filteredOut = 0;
+        if (modifiedSince) {
+          const topicCountBeforeFilter = countTopics(contentTree);
+          const cutoff = new Date(modifiedSince);
+          contentTree = filterTreeByModifiedSince(contentTree, cutoff);
+          filteredOut = topicCountBeforeFilter - countTopics(contentTree);
+        }
 
         const topicCount = countTopics(contentTree);
         const moduleCount = countModules(contentTree);
@@ -326,6 +333,7 @@ export function registerGetCourseContent(
           contentTree,
           topicCount,
           moduleCount,
+          ...(modifiedSince ? { modifiedSince, returned: topicCount, filteredOut } : {}),
         });
       } catch (error) {
         return sanitizeError(error);

@@ -7,14 +7,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import type { AuthProvider } from "../types/index.js";
+import { writeFileAtomicSync } from "./atomic-write.js";
 
 /** JSON schema for ~/.brightspace-mcp/config.json */
 export interface ConfigStoreData {
   baseUrl?: string;
-  authProvider?: AuthProvider;
   username?: string;
+  /** Read only for migration from v1. Never written by saveConfigStore. */
   password?: string;
+  campus?: string;
   sessionDir?: string;
   tokenTtl?: number;
   headless?: boolean;
@@ -36,13 +37,18 @@ export function loadConfigStore(): ConfigStoreData {
 }
 
 export function saveConfigStore(config: ConfigStoreData): void {
+  if (config.password !== undefined) {
+    throw new Error("Passwords must be saved in the native credential store before saving configuration.");
+  }
   const isWindows = process.platform === "win32";
   if (!fs.existsSync(CONFIG_DIR)) {
     fs.mkdirSync(CONFIG_DIR, { recursive: true, ...(isWindows ? {} : { mode: 0o700 }) });
   }
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2) + "\n", {
-    ...(isWindows ? {} : { mode: 0o600 }),
-  });
+  writeFileAtomicSync(
+    CONFIG_FILE,
+    JSON.stringify(config, null, 2) + "\n",
+    isWindows ? {} : { mode: 0o600 }
+  );
 }
 
 export function getConfigStorePath(): string {
