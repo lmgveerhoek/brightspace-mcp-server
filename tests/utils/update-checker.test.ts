@@ -90,6 +90,18 @@ describe("initUpdateChecker", () => {
     expect(peekUpdateNotice()).toBeNull();
   });
 
+  it("does not recommend or fetch incompatible registry releases", async () => {
+    const fetchImpl = vi.fn(async () => okJson({ version: "99.0.0" }));
+    const clearCaches = vi.fn(async () => 1);
+    const schedule = vi.fn();
+    await initUpdateChecker({ enabled: false, fetchImpl: fetchImpl as unknown as typeof fetch, clearCaches });
+    startUpdateChecks({ enabled: false, fetchImpl: fetchImpl as unknown as typeof fetch, clearCaches, setIntervalImpl: schedule });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(clearCaches).not.toHaveBeenCalled();
+    expect(schedule).not.toHaveBeenCalled();
+    expect(peekUpdateNotice()).toBeNull();
+  });
+
   it("swallows a failed registry lookup silently", async () => {
     const fetchImpl = vi.fn(async () => {
       throw new Error("timeout");

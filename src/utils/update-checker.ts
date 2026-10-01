@@ -169,6 +169,8 @@ export async function fetchLatestVersion(fetchImpl: typeof fetch = fetch): Promi
 }
 
 export interface UpdateCheckDeps {
+  /** False when registry releases do not contain the configured school handler. */
+  enabled?: boolean;
   fetchImpl?: typeof fetch;
   env?: Record<string, string | undefined>;
   installedVersion?: string;
@@ -183,6 +185,7 @@ export interface UpdateCheckDeps {
  */
 export async function initUpdateChecker(deps: UpdateCheckDeps = {}): Promise<void> {
   const {
+    enabled = true,
     fetchImpl = fetch,
     env = process.env,
     installedVersion = getInstalledVersion(),
@@ -190,7 +193,7 @@ export async function initUpdateChecker(deps: UpdateCheckDeps = {}): Promise<voi
     clearCaches = () => clearAllNpxCaches(),
   } = deps;
 
-  if (env.D2L_NO_UPDATE_CHECK) return;
+  if (!enabled || env.D2L_NO_UPDATE_CHECK) return;
 
   try {
     const latest = await fetchLatestVersion(fetchImpl);
@@ -236,6 +239,7 @@ export interface PeriodicUpdateDeps extends UpdateCheckDeps {
  * point it would otherwise exit.
  */
 export function startUpdateChecks(deps: PeriodicUpdateDeps = {}): () => void {
+  if (deps.enabled === false) return () => {};
   const {
     intervalMs = DEFAULT_CHECK_INTERVAL_MS,
     setIntervalImpl = setInterval as unknown as (fn: () => void, ms: number) => { unref?: () => void },

@@ -29,6 +29,8 @@ import { fetchLatestVersion, isNewerVersion, ownNpxCacheDir } from "./update-che
 export const REEXEC_SENTINEL = "D2L_REEXECED";
 
 export interface ReexecDeps {
+  /** Custom school flows must keep the installed code instead of switching distributions. */
+  allowRegistryReexec?: boolean;
   env?: NodeJS.ProcessEnv;
   argv?: string[];
   installedVersion?: string;
@@ -61,8 +63,11 @@ export function shouldReexec(opts: {
   latest: string | null;
   installedVersion: string;
   runningFromNpxCache: boolean;
+  automatic?: boolean;
+  allowRegistryReexec?: boolean;
 }): boolean {
   const { env, latest, installedVersion, runningFromNpxCache } = opts;
+  if (opts.automatic || opts.allowRegistryReexec === false) return false;
   if (env[REEXEC_SENTINEL]) return false; // we are already the child
   if (env.D2L_NO_UPDATE_CHECK) return false;
   if (runningFromNpxCache) return false; // npx just fetched this
@@ -80,6 +85,7 @@ export function shouldReexec(opts: {
  */
 export async function reexecLatestIfStale(deps: ReexecDeps = {}): Promise<number | null> {
   const {
+    allowRegistryReexec = true,
     env = process.env,
     argv = process.argv,
     installedVersion,
@@ -93,10 +99,13 @@ export async function reexecLatestIfStale(deps: ReexecDeps = {}): Promise<number
 
   // Cheap local checks first, so an opted-out or npx-launched run never even
   // touches the network.
-  if (env[REEXEC_SENTINEL] || env.D2L_NO_UPDATE_CHECK || runningFromNpxCache) return null;
+  // AuthRunner must use the same installation as its MCP server. A registry
+  // hop can remove a custom SSO handler and also change the child protocol.
+  const automatic = argv.includes("--automatic");
+  if (automatic || !allowRegistryReexec || env[REEXEC_SENTINEL] || env.D2L_NO_UPDATE_CHECK || runningFromNpxCache) return null;
 
   const latest = await fetchLatestVersion(fetchImpl);
-  if (!shouldReexec({ env, latest, installedVersion, runningFromNpxCache })) return null;
+  if (!shouldReexec({ env, latest, installedVersion, runningFromNpxCache, automatic, allowRegistryReexec })) return null;
 
   const args = ["-y", `${PACKAGE_NAME}@latest`, "auth", ...passthroughFlags(argv)];
 

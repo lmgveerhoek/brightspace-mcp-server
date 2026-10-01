@@ -50,13 +50,15 @@ you're at and skips SUNY's campus picker when you sign in:
 npx -y brightspace-mcp-server@latest setup --suny
 ```
 
-TU Delft students can select the NetID preset:
+TU Delft students using this fork can select the NetID preset from the repository after building it:
 
 ```bash
-npx -y brightspace-mcp-server@latest setup --tudelft
+node build/index.js setup --tudelft
 ```
 
 TU Delft NetID sign-in normally runs headlessly with saved credentials. The server keeps the current v3 encrypted browser state and mints API tokens from the Brightspace session after sign-in.
+
+Configure your MCP client to run `node` with the absolute path to this repository's `build/index.js`. The public npm package currently has no TU Delft handler. TU Delft auth and update notices therefore keep this fork's installed code; update this checkout and rebuild it to receive changes. To retry sign-in from the repository, run `node build/index.js auth`. Automatic re-authentication always uses the same installation as the running server.
 
 The wizard saves your password in the native credential store and asks how you complete MFA. Authentication can wait for approval or number matching, prompt in the terminal for a code from Google Authenticator or another app, or open a visible browser for other interactive methods. The wizard can configure Claude Desktop, Cursor, Codex Desktop and CLI, and Claude Code when they are installed. Restart your AI client when it finishes.
 

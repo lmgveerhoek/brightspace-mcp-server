@@ -15,6 +15,7 @@ import { AUTH_COMMAND, SETUP_COMMAND } from "./utils/commands.js";
 import { initUpdateChecker, peekUpdateNotice } from "./utils/update-checker.js";
 import { reexecLatestIfStale } from "./utils/self-update.js";
 import { detectSkew } from "./utils/install-sites.js";
+import { registryUpdatesEnabled } from "./utils/update-policy.js";
 
 dotenv.config({ quiet: true });
 const pkg = JSON.parse(readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"));
@@ -35,22 +36,32 @@ async function requestMfaCode(): Promise<string> {
 async function main(): Promise<void> {
   const automatic = process.argv.includes("--automatic");
 
-  // If this copy is stale, hand off to the current release instead of running
-  // our own out-of-date sign-in code. No prompt, no user action.
-  const reexecCode = await reexecLatestIfStale({ installedVersion: pkg.version });
-  if (reexecCode !== null) {
-    process.exitCode = reexecCode;
-    return;
-  }
-
-  // Both started early so results are ready by the time we print, and awaited
-  // in finally so a fast failure cannot outrun them. The skew scan needs no
-  // network, so it still reports when the registry is unreachable.
-  const updateCheck = initUpdateChecker({ installedVersion: pkg.version });
-  const skewCheck = detectSkew(pkg.version);
+  let updateCheck: Promise<void> = Promise.resolve();
+  let skewCheck: Promise<string | null> = Promise.resolve(null);
+  let authCommand = AUTH_COMMAND;
+  let setupCommand = SETUP_COMMAND;
 
   try {
     const config = await loadConfig();
+    const registryEnabled = registryUpdatesEnabled(config);
+    // Resolve the school before selecting a distribution: the public package
+    // does not contain this fork's TU Delft flow. Automatic re-authentication
+    // always stays with the installation that launched AuthRunner.
+    const reexecCode = await reexecLatestIfStale({
+      installedVersion: pkg.version, allowRegistryReexec: registryEnabled,
+    });
+    if (reexecCode !== null) {
+      process.exitCode = reexecCode;
+      return;
+    }
+    updateCheck = initUpdateChecker({ installedVersion: pkg.version, enabled: registryEnabled });
+    if (registryEnabled) {
+      skewCheck = detectSkew(pkg.version);
+    } else {
+      const entrypoint = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "index.js");
+      authCommand = `"${process.execPath}" "${entrypoint}" auth`;
+      setupCommand = `"${process.execPath}" "${entrypoint}" setup --tudelft`;
+    }
     console.error(`\n=== Brightspace Authentication v${pkg.version} ===\n`);
     console.error(config.headless
       ? "Authentication runs headlessly. MFA numbers and code prompts appear here."
@@ -97,8 +108,8 @@ async function main(): Promise<void> {
       : code === "AUTH_TRANSPORT" ? 6
       : error instanceof MfaApprovalError ? 7 : 1;
     console.error("\nAuthentication failed:", error instanceof Error ? error.message : "Unknown authentication error");
-    console.error(`Run \`${SETUP_COMMAND}\` to update saved credentials.`);
-    console.error(`Run \`${AUTH_COMMAND}\` to retry explicitly. This bypasses the automatic MFA cooldown.`);
+    console.error(`Run \`${setupCommand}\` to update saved credentials.`);
+    console.error(`Run \`${authCommand}\` to retry explicitly. This bypasses the automatic MFA cooldown.`);
   } finally {
     // The failure path is exactly where knowing you are out of date matters
     // most, so print these either way.

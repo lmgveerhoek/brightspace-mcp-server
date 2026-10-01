@@ -14,6 +14,7 @@ import { loadConfig } from "./utils/config.js";
 import { TokenManager, AuthRunner } from "./auth/index.js";
 import { D2LApiClient } from "./api/index.js";
 import { startUpdateChecks } from "./utils/update-checker.js";
+import { registryUpdatesEnabled } from "./utils/update-policy.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
@@ -118,7 +119,7 @@ if (subcommand === 'setup') {
       // Check for updates now, then every few hours. A stdio server can stay
       // alive for days, so a boot-only check would never see a release. The
       // interval is unref'd and cannot hold the process open.
-      startUpdateChecks();
+      startUpdateChecks({ enabled: registryUpdatesEnabled(config) });
 
       // Log active course filter config if any filter is set
       if (config.courseFilter.includeCourseIds || config.courseFilter.excludeCourseIds || !config.courseFilter.activeOnly) {
