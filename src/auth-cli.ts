@@ -1,104 +1,125 @@
 #!/usr/bin/env node
-/**
- * Brightspace MCP Server
- * Copyright (c) 2026 Rohan Muppa. All rights reserved.
- * Licensed under MIT — see LICENSE file for details.
- *
- * https://github.com/rohanmuppa/brightspace-mcp-server
- */
+/** Brightspace MCP Server. Copyright (c) 2026 Rohan Muppa. MIT licensed. */
 
-import * as fs from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline/promises";
 import dotenv from "dotenv";
 import { loadConfig } from "./utils/config.js";
 import { BrowserAuth, TokenManager } from "./auth/index.js";
+import { MfaApprovalError } from "./auth/sso-flow.js";
+import { NativeCredentialStoreError } from "./auth/credential-store.js";
+import { retireLegacyProfile } from "./auth/legacy-profile.js";
+import { AUTH_COMMAND, SETUP_COMMAND } from "./utils/commands.js";
+import { initUpdateChecker, peekUpdateNotice } from "./utils/update-checker.js";
+import { reexecLatestIfStale } from "./utils/self-update.js";
+import { detectSkew } from "./utils/install-sites.js";
+import { registryUpdatesEnabled } from "./utils/update-policy.js";
 
-// Load .env file so credentials are available via process.env
 dotenv.config({ quiet: true });
+const pkg = JSON.parse(readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"));
 
-const pkgVersion = (() => {
+async function requestMfaCode(): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
   try {
-    const pkg = JSON.parse(
-      readFileSync(
-        path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json"),
-        "utf-8",
-      ),
-    );
-    return pkg.version ?? "unknown";
-  } catch {
-    return "unknown";
-  }
-})();
-
-async function main(): Promise<void> {
-  try {
-    // Load configuration from environment
-    const config = loadConfig();
-
-    // Print header
-    console.log(`\n=== Brightspace Authentication v${pkgVersion} - by Rohan Muppa ===\n`);
-
-    // Check for credentials and provide status
-    if (config.username && config.password) {
-      console.log(`Authenticating as: ${config.username}`);
-    } else {
-      console.log("No credentials. Opening browser for manual login.");
+    while (true) {
+      const code = (await rl.question("Enter the code from your authenticator app: ")).replace(/\s/g, "");
+      if (/^\d{6,8}$/.test(code)) return code;
+      console.error("Enter the 6-8 digit code shown by your authenticator app.");
     }
-
-    console.log("\nStarting authentication...\n");
-
-    // Create BrowserAuth with config
-    const browserAuth = new BrowserAuth(config);
-
-    // Authenticate and get token
-    const token = await browserAuth.authenticate();
-
-    // Create TokenManager and persist token
-    const tokenManager = new TokenManager(config.sessionDir);
-    await tokenManager.setToken(token);
-
-    // Verify session.json was actually written to disk
-    const sessionFile = path.join(config.sessionDir, "session.json");
-    try {
-      await fs.access(sessionFile);
-    } catch {
-      console.error(
-        `\nWARNING: session.json was not found at ${sessionFile} after save.`
-      );
-      console.error(
-        "Token was captured but failed to persist. Retrying save..."
-      );
-      // Retry once — the directory should already exist from the first attempt
-      await tokenManager.setToken(token);
-      try {
-        await fs.access(sessionFile);
-        console.log("Retry succeeded — session.json saved.");
-      } catch {
-        console.error("Retry failed. Check directory permissions on", config.sessionDir);
-        process.exit(1);
-      }
-    }
-
-    // Print success
-    console.log("\n=== Authentication successful! ===");
-    console.log(`Session saved to ${sessionFile}`);
-    console.log("\nThe MCP server will use this token automatically.");
-    console.log("You can now add the server to your Claude Desktop configuration.\n");
-
-    process.exit(0);
-  } catch (error) {
-    console.error("\n=== Authentication failed ===");
-    console.error("\nError:", error instanceof Error ? error.message : String(error));
-    console.error("\nTroubleshooting tips:");
-    console.error("1. Ensure D2L_USERNAME and D2L_PASSWORD are set correctly in .env");
-    console.error("2. If MFA failed, retry and complete the prompt on your phone or in the browser");
-    console.error("3. Check that you have a stable internet connection");
-    console.error("4. Try running with D2L_HEADLESS=false to see the browser");
-    console.error("\nFor more details, check the error message above.\n");
-    process.exit(1);
+  } finally {
+    rl.close();
   }
 }
 
-main();
+async function main(): Promise<void> {
+  const automatic = process.argv.includes("--automatic");
+
+  let updateCheck: Promise<void> = Promise.resolve();
+  let skewCheck: Promise<string | null> = Promise.resolve(null);
+  let authCommand = AUTH_COMMAND;
+  let setupCommand = SETUP_COMMAND;
+
+  try {
+    const config = await loadConfig();
+    const registryEnabled = registryUpdatesEnabled(config);
+    // Resolve the school before selecting a distribution: the public package
+    // does not contain this fork's TU Delft flow. Automatic re-authentication
+    // always stays with the installation that launched AuthRunner.
+    const reexecCode = await reexecLatestIfStale({
+      installedVersion: pkg.version, allowRegistryReexec: registryEnabled,
+    });
+    if (reexecCode !== null) {
+      process.exitCode = reexecCode;
+      return;
+    }
+    updateCheck = initUpdateChecker({ installedVersion: pkg.version, enabled: registryEnabled });
+    if (registryEnabled) {
+      skewCheck = detectSkew(pkg.version);
+    } else {
+      const entrypoint = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "index.js");
+      authCommand = `"${process.execPath}" "${entrypoint}" auth`;
+      setupCommand = `"${process.execPath}" "${entrypoint}" setup --tudelft`;
+    }
+    console.error(`\n=== Brightspace Authentication v${pkg.version} ===\n`);
+    console.error(config.headless
+      ? "Authentication runs headlessly. MFA numbers and code prompts appear here."
+      : "Authentication opens a browser so you can complete MFA in the sign-in page.");
+
+    const tokenManager = new TokenManager({
+      sessionDir: config.sessionDir,
+      baseUrl: config.baseUrl,
+      tokenTtl: config.tokenTtl,
+    });
+    const codePrompt = config.headless && !automatic && process.stdin.isTTY ? requestMfaCode : undefined;
+    // In automatic mode, tell the parent (AuthRunner) about an MFA challenge
+    // the moment it appears, so a blocked tool call can answer within
+    // seconds instead of waiting out the whole approval window. Stdout only
+    // — the parent parses stdout for structured markers, never stderr.
+    const onMfaChallenge = automatic
+      ? (number: string | null) => console.log(number ? `MFA_NUMBER:${number}` : "MFA_PENDING")
+      : undefined;
+    await new BrowserAuth(config, { requestMfaCode: codePrompt, onMfaChallenge }).authenticate({
+      automatic,
+      onAuthenticated: async (token) => {
+        await tokenManager.setToken(token);
+        await retireLegacyProfile(config.sessionDir);
+        if (config.legacyBrowserStateMigrated && config.sessionRoot && config.sessionRoot !== config.sessionDir) {
+          await retireLegacyProfile(config.sessionRoot);
+        }
+      },
+    });
+    console.error("\nAuthentication successful. Your encrypted session is ready for the MCP server.");
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    // A pending number-match approval gets its own exit code so the caller
+    // can tell "still waiting on the phone" apart from a hard failure, and
+    // its own stdout marker so the digits — already validated to 1-3 digits
+    // where they were scraped — can cross the process boundary as data
+    // rather than free-form text.
+    if (error instanceof MfaApprovalError && error.numberMatch) {
+      console.log(`MFA_NUMBER:${error.numberMatch}`);
+    }
+    process.exitCode = error instanceof NativeCredentialStoreError ? 5
+      : code === "AUTH_IN_PROGRESS" ? 2
+      : code === "AUTH_COOLDOWN" ? 3
+      : code === "AUTH_UNSUPPORTED" ? 4
+      : code === "AUTH_TRANSPORT" ? 6
+      : error instanceof MfaApprovalError ? 7 : 1;
+    console.error("\nAuthentication failed:", error instanceof Error ? error.message : "Unknown authentication error");
+    console.error(`Run \`${setupCommand}\` to update saved credentials.`);
+    console.error(`Run \`${authCommand}\` to retry explicitly. This bypasses the automatic MFA cooldown.`);
+  } finally {
+    // The failure path is exactly where knowing you are out of date matters
+    // most, so print these either way.
+    await updateCheck;
+    const notice = peekUpdateNotice();
+    if (notice) console.error(`\n${notice}`);
+
+    const skew = await skewCheck;
+    if (skew) console.error(`\n${skew}`);
+  }
+}
+
+await main();

@@ -2,11 +2,11 @@
 
 > **By [Rohan Muppa](https://github.com/rohanmuppa), ECE @ Purdue**
 
-Talk to your Brightspace courses with AI. Ask about grades, due dates, announcements, and more. Works with Claude, ChatGPT, Cursor, and Windsurf.
+Talk to your Brightspace courses with AI. Ask about grades, due dates, quizzes, announcements, and more. Works with Claude Desktop, Claude Code, Cursor, ChatGPT Desktop, Windsurf, and any MCP client.
 
 This is an [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server that connects your AI to D2L Brightspace so it can pull your grades, assignments, syllabus, and course content on demand.
 
-Works with any school that uses D2L Brightspace, including Purdue, TU Delft, USC, and hundreds more.
+Connects to D2L Brightspace. Automatic login supports Purdue's Microsoft Entra flow, SUNY campus selection, Western University, and TU Delft NetID via SURFconext. Other schools need a compatible automated sign-in flow; unsupported login pages return an actionable error.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/RohanMuppa/brightspace-mcp-server/main/docs/how-it-works.svg" alt="Architecture diagram" width="100%">
@@ -19,7 +19,7 @@ Works with any school that uses D2L Brightspace, including Purdue, TU Delft, USC
 
 ## Install
 
-**You need:** [Node.js 18+](https://nodejs.org/) (download the LTS version)
+**You need:** [Node.js 20+](https://nodejs.org/) and an available native credential store: macOS Keychain, Windows Credential Manager, or Linux Secret Service. Linux requires `secret-tool` and an unlocked desktop keyring. Install `libsecret-tools` on Debian/Ubuntu, or the package providing `secret-tool` on your distribution. A container or SSH session without Secret Service cannot persist authentication in v2.
 
 **Option 1: Let your AI do it**
 
@@ -28,30 +28,41 @@ Paste this into Claude Code, Cursor, Windsurf, Copilot, Codex, or any AI coding 
 ```
 Install brightspace-mcp-server for me by following
 https://github.com/RohanMuppa/brightspace-mcp-server/blob/main/LLMs.md
-(use --purdue if I'm at Purdue).
+(use --purdue if I'm at Purdue, or --suny if I'm at a SUNY campus).
 ```
 
 **Option 2: Run it yourself**
 
 ```bash
-npx brightspace-mcp-server setup
+npx -y brightspace-mcp-server@latest setup
 ```
 
 Purdue students can add `--purdue` to skip entering the school URL:
 
 ```bash
-npx brightspace-mcp-server setup --purdue
+npx -y brightspace-mcp-server@latest setup --purdue
 ```
 
-TU Delft students can add `--tudelft`:
+SUNY campuses share one Brightspace site, so `--suny` also asks which campus
+you're at and skips SUNY's campus picker when you sign in:
 
 ```bash
-npx brightspace-mcp-server setup --tudelft
+npx -y brightspace-mcp-server@latest setup --suny
 ```
 
-Environment-based configurations can select the same flow with `D2L_AUTH_PROVIDER=tudelft`. For TU Delft, authentication and auto re-auth run completely in the background (headless) since Brightspace does not require MFA.
+TU Delft students using this fork can select the NetID preset from the repository after building it:
 
-The wizard walks you through setup and auto configures Claude Desktop and Cursor. Restart your AI client when it finishes.
+```bash
+node build/index.js setup --tudelft
+```
+
+TU Delft NetID sign-in normally runs headlessly with saved credentials. The server keeps the current v3 encrypted browser state and mints API tokens from the Brightspace session after sign-in.
+
+Configure your MCP client to run `node` with the absolute path to this repository's `build/index.js`. The public npm package currently has no TU Delft handler. TU Delft auth and update notices therefore keep this fork's installed code; update this checkout and rebuild it to receive changes. To retry sign-in from the repository, run `node build/index.js auth`. Automatic re-authentication always uses the same installation as the running server.
+
+The wizard saves your password in the native credential store and asks how you complete MFA. Authentication can wait for approval or number matching, prompt in the terminal for a code from Google Authenticator or another app, or open a visible browser for other interactive methods. The wizard can configure Claude Desktop, Cursor, Codex Desktop and CLI, and Claude Code when they are installed. Restart your AI client when it finishes.
+
+Any other D2L school: run `setup` without a flag and paste your Brightspace URL (for example `https://yourschool.brightspace.com`).
 
 <details>
 <summary>Using a different client? Configure it manually.</summary>
@@ -64,64 +75,71 @@ npx -y brightspace-mcp-server@latest
 
 On **Windows**, npx must be wrapped: `cmd /c npx -y brightspace-mcp-server@latest`
 
-You still need to run `npx brightspace-mcp-server setup` first to save your credentials.
+You still need to run `npx -y brightspace-mcp-server@latest setup` first to save your credentials.
+
+For Codex Desktop and Codex CLI, run:
+
+```bash
+codex mcp add brightspace -- npx -y brightspace-mcp-server@latest
+```
+
+Codex Desktop and CLI use the same user configuration on a computer. Restart the desktop app or start a new CLI session after registration.
+
+For Claude Code, run:
+
+```bash
+claude mcp add --scope user brightspace -- npx -y brightspace-mcp-server@latest
+```
+
+Claude Desktop uses a separate configuration, which the setup wizard can update automatically.
 
 </details>
 
+## Servers and Containers
+
+A server or container usually has no desktop keyring. Set `D2L_CREDENTIAL_STORE=env` to read the password from `D2L_PASSWORD` and the session encryption key from `D2L_SESSION_KEY` (64 hex characters, for example from `openssl rand -hex 32`) instead. Nothing is written to a keyring or file; the encrypted browser state in `D2L_SESSION_DIR` stays readable across restarts as long as `D2L_SESSION_KEY` stays the same. Give the rest of the settings as environment variables too: `D2L_BASE_URL`, `D2L_USERNAME`, `D2L_AUTH_PROVIDER` (for example `tudelft`) and `D2L_HEADLESS=true`.
+
 ## Session Expired?
 
-Sessions re-authenticate automatically. If auto-reauth fails (e.g., you missed the MFA push or code):
+There is nothing to log into first. Ask for your grades and the sign-in happens as part of that request, so the assistant never has to check whether you are authenticated before it can answer. Starting your AI client touches Brightspace not at all: a restart on its own will never set off an MFA prompt.
+
+Returning the next day normally requires no action. The server renews short-lived API tokens over HTTPS using the saved Brightspace session. If that session ends, a browser restores your saved Microsoft session and tries silent SSO. Approval and code-based modes stay headless; when an automatic run needs a code, run the auth command below to enter it securely in the terminal.
+
+If visible-browser mode is configured, the window stays open for up to five minutes so you can finish credentials and MFA manually when automatic sign-in cannot continue. Rerunning setup preserves your previous hidden or visible choice as the prompt default.
+
+Your school's policy controls when MFA is required. There is no local 24-hour cutoff, and the server no longer discards browser state after one hour. A network outage preserves the saved session and returns a temporary error.
+
+If you miss an MFA request, automatic browser authentication pauses for five minutes before trying again. Existing tokens and HTTP token renewal still work. Browser-based SSO also pauses because Microsoft can send another phone prompt during a redirect, even without a password submission. Run this command in a terminal to retry immediately, see a number match, or enter an authenticator code:
 
 ```bash
-npx brightspace-mcp-server auth
+npx -y brightspace-mcp-server@latest auth
 ```
+
+Run it from your home folder. On macOS, a terminal that lacks Files and Folders permission (the terminal panel inside Claude Desktop, or a fresh editor terminal) cannot start `npx` from inside Documents, Desktop, or Downloads — it fails with `EPERM: process.cwd failed … uv_cwd` before the server runs. The same applies if your AI client launches the server with one of those folders as its working directory; grant the app access under System Settings → Privacy & Security → Files and Folders, or start the server elsewhere.
+
+**MFA at Purdue** commonly uses Microsoft Authenticator number matching (some schools use Duo instead). When a sign-in needs it, the tool call itself returns quickly with the number to enter, rather than sitting silent for up to five minutes — approve it on your phone, then call the tool again; sign-in finishes in the background in the meantime. Google Authenticator and other one-time-code apps work too, with no setting to change: run the auth command above in a terminal and it prompts for the code when your provider asks for one. Pick the visible-browser option during setup only if your identity provider needs interaction the server cannot drive. The MCP also sends authentication progress as logging notifications to clients that display them, useful if you don't see the number in the tool response for some reason.
+
+**On a Duo tenant**, if Duo asks "Is this your device?" before it will send a push, automatic sign-in answers **yes** so the push can go out at all — a headless run has nobody to click it otherwise. That also makes Duo remember the device, which skips its own device check on later logins from this machine. Don't run automatic sign-in on a shared or public computer if you'd rather Duo keep asking. Setting `D2L_DUO_PASSCODE` to any value switches from waiting for a push to typing a code from Duo Mobile's passcode option instead.
 
 ## What You Can Ask About
 
 | Topic | Examples |
 |-------|---------|
 | Grades | "Am I passing all my classes?" · "Compare my grades across all courses" |
-| Assignments | "What's due in the next 48 hours?" · "Summarize every assignment I haven't turned in yet" |
-| Announcements | "Did any professor post something important today?" · "What did my CS prof announce this week?" |
-| Course content | "Find the midterm review slides" · "Download every PDF from Module 5" · "Which lecture slides are not yet released?" |
+| Assignments | "What's due in the next 48 hours?" · "Summarize every assignment I haven't turned in yet" · "Give me the link to submit HW 4" |
+| Quizzes | "Which quizzes close this week?" · "Is Quiz 3 timed, and does it have a grace period?" |
+| Assignment files | "What does the lab 4 spec actually ask for?" · "Summarize the rubric attached to the project" |
+| Exams | "Is there a midterm in the gradebook that isn't on my assignments list?" |
+| Announcements | "Did any professor post something important today?" · "What did my CS prof announce this week?" · "Any announcements since last Monday?" · "Read the file attached to today's announcement" · "Save the rubric my prof attached to that announcement" |
+| Course content | "Find the midterm review slides" · "Download every PDF from Module 5" · "What's new in this course since I last checked?" · "Which lecture slides are not yet released?" |
 | Roster | "Who are the TAs for ECE 264?" · "Get me my instructor's email" |
 | Discussions | "What are people saying in the final project thread?" · "Summarize the latest discussion posts" |
-| Planning | "Build me a study schedule based on my upcoming due dates" · "Which class needs the most attention right now?" |
+| Video transcripts | "What did the professor say about pinch-off in Tuesday's lecture recording?" · "Summarize last week's BoilerCast video" — works for Kaltura and YouTube embeds; other platforms report that they aren't supported yet |
+| Troubleshooting | "Which version of the Brightspace server am I running?" · "Where is my Brightspace config file?" — `get_server_info` reports the version, Node runtime, platform, config and session paths, school URL, and whether a credential is stored, without contacting Brightspace or revealing secrets |
+| Calendar | "When is my midterm?" · "What's on my calendar this week?" · "Is lab cancelled on Thursday?" — reads exams, labs, review sessions, and deadlines instructors put only on the course calendar |
+| Planning | "Build me a study schedule based on my upcoming due dates" · "Which class needs the most attention right now?" — pulls from assignments, quizzes, graded discussion topics (any topic with a due date), and course calendar events such as exams and labs |
 
-## Security
 
-- Credentials stay on your machine at `~/.brightspace-mcp/config.json` (restricted permissions)
-- Session tokens are encrypted (AES-256-GCM)
-- All traffic to Brightspace is HTTPS
-- Nothing is sent anywhere except your school's login page
-
-## Contributing & Forking
-
-Want to add your school, build a new tool, or fix something? Fork the repo, make your changes, and open a pull request. If it gets merged, it ships to every user automatically.
-
-```bash
-git clone https://github.com/RohanMuppa/brightspace-mcp-server.git
-cd brightspace-mcp-server
-npm install
-npm run dev
-```
-
-**Add your school:** Add a preset with an explicit auth provider to `SCHOOL_PRESETS` in `src/setup.ts`. If your school's login flow is different, add a handler in `src/auth/` and register it in `createSSOFlow`.
-
-**Add a new tool:** Create a file in `src/tools/`, add the schema in `schemas.ts`, export it in `src/tools/index.ts`, and register it in `src/index.ts`. Use any existing tool as a template.
-
-**Run your own version:** You can also fork and run it independently. Clone it, build it, and point your AI client to the local `build/index.js` instead of using `npx`. No npm needed. Just know that forks don't receive updates from this repo automatically. If your changes could help others, consider opening a PR.
+Course modules and topics report `isAvailable`, `availabilityStatus`, `availabilityMessage`, `startDate`, and `endDate`. If a file download returns 403 or 404, the server checks topic metadata and the course table of contents for future release dates or restrictions and explains the result instead of showing a generic download error.
 
 Licensed under the MIT License.
-
-## Updates
-
-Automatic. Every time your AI client starts a session, it runs `npx brightspace-mcp-server@latest` which pulls the newest version from npm. No action needed.
-
-If you ever suspect you're on an old version, run `npm cache clean --force` to clear the cache.
-
----
-
-Proudly made for Boilermakers by [Rohan Muppa](https://github.com/rohanmuppa) 🚂
-
-[Report a bug](https://github.com/rohanmuppa/brightspace-mcp-server/issues) · MIT · Copyright 2026 Rohan Muppa

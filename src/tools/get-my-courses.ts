@@ -6,6 +6,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { D2LApiClient, DEFAULT_CACHE_TTLS } from "../api/index.js";
+import { fetchAllItems } from "../api/paginate.js";
 import {
   GetMyCoursesSchema,
 } from "./schemas.js";
@@ -23,15 +24,8 @@ interface EnrollmentItem {
   Access: {
     ClasslistRoleName: string;
     IsActive: boolean;
+    CanAccess?: boolean;
     LastAccessed: string | null;
-  };
-}
-
-interface EnrollmentResponse {
-  Items: EnrollmentItem[];
-  PagingInfo?: {
-    HasMoreItems: boolean;
-    Bookmark?: string;
   };
 }
 
@@ -70,28 +64,20 @@ export function registerGetMyCourses(
           `/enrollments/myenrollments/?orgUnitTypeId=3${activeOnly ? "&isActive=true" : ""}`
         );
 
-        // Fetch enrollments
-        const response = await apiClient.get<EnrollmentResponse>(path, {
+        // Fetch enrollments, following the bookmark chain to the last page
+        const items = await fetchAllItems<EnrollmentItem>(apiClient, path, {
           ttl: DEFAULT_CACHE_TTLS.enrollments,
         });
 
-        // Check for pagination
-        if (response.PagingInfo?.HasMoreItems) {
-          log(
-            "WARN",
-            "get_my_courses: Pagination detected but not implemented. Some courses may be missing.",
-            { hasMore: true }
-          );
-        }
-
         // Map to clean objects and apply course filter
         const courses = applyCourseFilter(
-          response.Items.map((item) => ({
+          items.map((item) => ({
             id: item.OrgUnit.Id,
             name: item.OrgUnit.Name,
             code: item.OrgUnit.Code,
             role: item.Access.ClasslistRoleName,
             isActive: item.Access.IsActive,
+            canAccess: item.Access.CanAccess,
             lastAccessed: item.Access.LastAccessed,
           })),
           { ...config.courseFilter, activeOnly }

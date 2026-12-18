@@ -6,6 +6,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { D2LApiClient, DEFAULT_CACHE_TTLS } from "../api/index.js";
+import { fetchAllObjects } from "../api/paginate.js";
 import {
   GetRosterSchema,
 } from "./schemas.js";
@@ -24,11 +25,6 @@ interface ClasslistUser {
   LastAccessed: string | null;
 }
 
-interface ClasslistResponse {
-  Objects: ClasslistUser[];
-  Next?: string | null;
-}
-
 // Purdue-specific role IDs. These are institution-specific values.
 // If using at another institution, you may need to adjust these.
 // Discover by fetching classlist for a known course and inspecting RoleId values.
@@ -36,9 +32,9 @@ const INSTRUCTOR_ROLE_ID = 109;
 const TA_ROLE_ID = 135;
 
 /**
- * Fetch a page of classlist users with optional filters
+ * Fetch every classlist user matching the optional filters, across all pages
  */
-async function fetchClasslistPage(
+async function fetchClasslistUsers(
   apiClient: D2LApiClient,
   courseId: number,
   options?: { roleId?: number; searchTerm?: string }
@@ -59,19 +55,9 @@ async function fetchClasslistPage(
     `/classlist/paged/${queryString ? "?" + queryString : ""}`
   );
 
-  const response = await apiClient.get<ClasslistResponse>(path, {
+  return fetchAllObjects<ClasslistUser>(apiClient, path, {
     ttl: DEFAULT_CACHE_TTLS.roster,
   });
-
-  if (response.Next) {
-    log(
-      "WARN",
-      "get_roster: Pagination detected but not implemented. Some users may be missing.",
-      { courseId, next: response.Next }
-    );
-  }
-
-  return response.Objects;
 }
 
 /**
@@ -94,18 +80,18 @@ export function registerGetRoster(
         log("DEBUG", "get_roster tool called", { args });
 
         // Parse and validate input
-        const { courseId, includeStudents, searchTerm } = GetRosterSchema.parse(args);
+        const { courseId, includeStudents, searchTerm, limit } = GetRosterSchema.parse(args);
 
-        let allUsers: ClasslistUser[] = [];
+        const allUsers: ClasslistUser[] = [];
 
         if (!includeStudents) {
           // Fetch instructors and TAs in parallel
           const [instructorResult, taResult] = await Promise.allSettled([
-            fetchClasslistPage(apiClient, courseId, {
+            fetchClasslistUsers(apiClient, courseId, {
               roleId: INSTRUCTOR_ROLE_ID,
               searchTerm,
             }),
-            fetchClasslistPage(apiClient, courseId, {
+            fetchClasslistUsers(apiClient, courseId, {
               roleId: TA_ROLE_ID,
               searchTerm,
             }),
@@ -129,29 +115,44 @@ export function registerGetRoster(
           }
         } else {
           // Fetch all users
-          allUsers = await fetchClasslistPage(apiClient, courseId, {
-            searchTerm,
-          });
+          allUsers.push(
+            ...(await fetchClasslistUsers(apiClient, courseId, { searchTerm }))
+          );
+        }
 
-          // Cap at 100 users to prevent MCP response size issues
-          if (allUsers.length > 100) {
-            log("WARN", "get_roster: Result set exceeds 100 users, truncating", {
-              total: allUsers.length,
-              returned: 100,
-            });
-            allUsers = allUsers.slice(0, 100);
-          }
+        // A very large roster would swamp the response, so it is capped. The
+        // cap is reported in the payload rather than only in a log line the
+        // model never sees: a 340 person lecture used to look like a 100
+        // person one, with nothing to say otherwise.
+        const total = allUsers.length;
+        const truncated = total > limit;
+        const kept = truncated ? allUsers.slice(0, limit) : allUsers;
+
+        if (truncated) {
+          log("WARN", "get_roster: Result set exceeds the limit, truncating", {
+            total,
+            returned: kept.length,
+          });
         }
 
         // Map to clean output
-        const roster = allUsers.map((user) => ({
+        const users = kept.map((user) => ({
           name: user.DisplayName,
           email: user.Email || null,
           role: user.ClasslistRoleDisplayName,
         }));
 
-        log("INFO", `get_roster: Retrieved ${roster.length} users for course ${courseId}`);
-        return toolResponse(roster);
+        log("INFO", `get_roster: Retrieved ${users.length} users for course ${courseId}`);
+        return toolResponse({
+          courseId,
+          total,
+          returned: users.length,
+          truncated,
+          ...(truncated
+            ? { note: `Showing ${users.length} of ${total}. Raise the limit argument to see more.` }
+            : {}),
+          users,
+        });
       } catch (error) {
         return sanitizeError(error);
       }

@@ -29,6 +29,17 @@ export const GetUpcomingDueDatesSchema = z.object({
   courseId: z.coerce.number().int().positive().optional().describe("Filter to a specific course ID"),
 });
 
+export const GetCalendarEventsSchema = z.object({
+  courseId: z.coerce.number().int().positive().optional()
+    .describe("Course ID to get calendar events for. If omitted, returns events across all enrolled courses."),
+  from: z.string().datetime({ offset: true, message: "from must be an ISO 8601 datetime, e.g. 2026-01-15T00:00:00Z" }).optional()
+    .describe("Start of the window, ISO 8601 (e.g. 2026-01-15T00:00:00Z). Defaults to now."),
+  to: z.string().datetime({ offset: true, message: "to must be an ISO 8601 datetime, e.g. 2026-01-22T00:00:00Z" }).optional()
+    .describe("End of the window, ISO 8601 (e.g. 2026-01-22T00:00:00Z). Defaults to 7 days after from."),
+  includeGenerated: z.boolean().default(false)
+    .describe("Include the events Brightspace generates from assignment, quiz, and discussion due dates (marked with generatedFrom). Off by default because get_upcoming_due_dates and get_assignments already report those."),
+});
+
 export const GetMyGradesSchema = z.object({
   courseId: z.coerce.number().int().positive().optional().describe("Course ID to get grades for. If omitted, returns grades for all enrolled courses."),
 });
@@ -36,6 +47,8 @@ export const GetMyGradesSchema = z.object({
 export const GetAnnouncementsSchema = z.object({
   courseId: z.coerce.number().int().positive().optional().describe("Course ID to get announcements for. If omitted, returns recent announcements across all courses."),
   count: z.coerce.number().int().min(1).max(50).default(10).describe("Maximum number of announcements to return"),
+  modifiedSince: z.string().datetime({ offset: true, message: "modifiedSince must be an ISO 8601 datetime, e.g. 2026-01-15T00:00:00Z" }).optional()
+    .describe("Only return announcements last modified at or after this ISO 8601 datetime (e.g. 2026-01-15T00:00:00Z). Announcements with no modified timestamp are always included. When set, the response reports how many announcements were filtered out."),
 });
 
 export const GetAssignmentsSchema = z.object({
@@ -52,6 +65,8 @@ export const GetCourseContentSchema = z.object({
     .describe("Case-insensitive substring match on module titles. Only returns modules whose title contains this string (e.g. 'Labs', 'Staff', 'Homeworks'). Children of matching modules are included in full."),
   maxDepth: z.coerce.number().int().min(1).max(10).optional()
     .describe("Limit recursive depth of the content tree. Depth 1 returns top-level modules with direct children only. Useful for getting a table of contents without all nested content."),
+  modifiedSince: z.string().datetime({ offset: true, message: "modifiedSince must be an ISO 8601 datetime, e.g. 2026-01-15T00:00:00Z" }).optional()
+    .describe("Only return topics last modified at or after this ISO 8601 datetime (e.g. 2026-01-15T00:00:00Z), plus any module that contains a matching topic. Topics with no modified timestamp are always included. When set, the response reports how many topics were filtered out."),
 });
 
 export const GetClasslistEmailsSchema = z.object({
@@ -67,7 +82,9 @@ export const DownloadFileSchema = z.object({
   folderId: z.coerce.number().int().positive().optional()
     .describe("Dropbox folder ID (for submission/feedback file downloads)."),
   fileId: z.coerce.number().int().positive().optional()
-    .describe("Specific file ID within a dropbox submission."),
+    .describe("Specific file ID within a dropbox submission, or an announcement attachment's file ID (with newsId)."),
+  newsId: z.coerce.number().int().positive().optional()
+    .describe("Announcement (news item) ID whose attachment to download. Requires fileId."),
   downloadPath: z.string().min(1)
     .describe("Absolute path to the directory where the file should be saved."),
   customFilename: z.string().max(255).optional()
@@ -90,6 +107,45 @@ export const GetDiscussionsSchema = z.object({
     .describe("Specific topic ID to get posts for. Requires forumId."),
 });
 
+export const GetAssignmentFilesSchema = z.object({
+  courseId: z.coerce.number().int().positive()
+    .describe("Course ID whose assignment attachments to look at."),
+  folderId: z.coerce.number().int().positive().optional()
+    .describe("Assignment (dropbox folder) ID. Omit to list every assignment in the course that has attachments."),
+  fileId: z.coerce.number().int().positive().optional()
+    .describe("Attachment file ID to read. Requires folderId. Omit to list the files without reading them."),
+  extractText: z.boolean().default(true)
+    .describe("Extract readable text from the file. Works for PDF, DOCX, XLSX, PPTX, and plain text."),
+  maxChars: z.coerce.number().int().positive().max(100000).default(12000)
+    .describe("Maximum characters of extracted text to return. The response reports whether it was truncated."),
+});
+
+export const GetAnnouncementFilesSchema = z.object({
+  courseId: z.coerce.number().int().positive()
+    .describe("Course ID whose announcement attachments to look at."),
+  newsId: z.coerce.number().int().positive().optional()
+    .describe("Announcement (news item) ID. Omit to list every announcement in the course that has attachments."),
+  fileId: z.coerce.number().int().positive().optional()
+    .describe("Attachment file ID to read. Requires newsId. Omit to list the files without reading them."),
+  extractText: z.boolean().default(true)
+    .describe("Extract readable text from the file. Works for PDF, DOCX, XLSX, PPTX, and plain text."),
+  maxChars: z.coerce.number().int().positive().max(100000).default(12000)
+    .describe("Maximum characters of extracted text to return. The response reports whether it was truncated."),
+});
+
+export const GetVideoTranscriptSchema = z.object({
+  courseId: z.coerce.number().int().positive().optional()
+    .describe("Course ID the video belongs to. Required together with topicId unless videoUrl is given directly."),
+  topicId: z.coerce.number().int().positive().optional()
+    .describe("Content topic ID (from get_course_content) whose embedded video to transcribe. Requires courseId."),
+  videoUrl: z.string().url().optional()
+    .describe("Direct video URL to transcribe, e.g. the url field get_course_content already returned. Use instead of courseId/topicId when you already have the link."),
+  offset: z.coerce.number().int().min(0).default(0)
+    .describe("Character offset into the transcript to resume from. Pass back nextOffset from a truncated response to fetch the next piece."),
+  maxChars: z.coerce.number().int().positive().max(100000).default(12000)
+    .describe("Maximum characters of transcript text to return in one call. The response reports whether it was truncated."),
+});
+
 export const GetRosterSchema = z.object({
   courseId: z.coerce.number().int().positive()
     .describe("Course ID to get roster for."),
@@ -97,4 +153,8 @@ export const GetRosterSchema = z.object({
     .describe("Include students in results. Default is instructors and TAs only."),
   searchTerm: z.string().max(200).optional()
     .describe("Optional search term to filter by name."),
+  limit: z.coerce.number().int().positive().max(1000).default(100)
+    .describe("Maximum users to return. Default 100. The response reports the true total and whether it was truncated."),
 });
+
+export const GetServerInfoSchema = z.object({});

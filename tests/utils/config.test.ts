@@ -1,75 +1,65 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as path from "node:path";
 
-// Mock config-store so tests don't read ~/.brightspace-mcp/config.json from host disk
-vi.mock("../../src/utils/config-store.js", () => ({
-  configStoreExists: vi.fn(() => false),
-  loadConfigStore: vi.fn(() => null),
-  saveConfigStore: vi.fn(),
-  getConfigStorePath: vi.fn(() => "/mock/path"),
+const fake = vi.hoisted(() => ({
+  dotenv: vi.fn(), password: vi.fn(), migrate: vi.fn(),
+  store: null as Record<string, unknown> | null,
 }));
+vi.mock("dotenv", () => ({ default: { config: fake.dotenv } }));
+vi.mock("../../src/utils/config-store.js", () => ({
+  configStoreExists: () => fake.store !== null,
+  loadConfigStore: () => fake.store,
+}));
+vi.mock("../../src/utils/secure-config.js", () => ({ resolveStoredPassword: fake.password }));
+vi.mock("../../src/auth/legacy-state.js", () => ({ migrateLegacyState: fake.migrate }));
+import { accountSessionDirectory, loadConfig } from "../../src/utils/config.js";
 
-import { loadConfig } from "../../src/utils/config.js";
-import * as configStore from "../../src/utils/config-store.js";
-
-describe("loadConfig headless default resolution", () => {
-  const originalEnv = { ...process.env };
-
+describe("resolved authentication configuration", () => {
   beforeEach(() => {
-    delete process.env.D2L_HEADLESS;
-    delete process.env.D2L_USERNAME;
-    delete process.env.D2L_PASSWORD;
-    vi.mocked(configStore.configStoreExists).mockReturnValue(false);
-    vi.mocked(configStore.loadConfigStore).mockReturnValue(null as any);
+    vi.resetAllMocks();
+    for (const key of Object.keys(process.env).filter(key => key.startsWith("D2L_"))) vi.stubEnv(key, undefined);
+    fake.store = null;
+    fake.password.mockResolvedValue("native-password");
+    fake.migrate.mockResolvedValue({ tokenState: "absent", browserState: "encrypted" });
   });
+  afterEach(() => vi.unstubAllEnvs());
 
-  afterEach(() => {
-    process.env = { ...originalEnv };
-  });
-
-  it("defaults headless to false when no credentials are present", () => {
-    const config = loadConfig();
-    expect(config.headless).toBe(false);
-  });
-
-  it("defaults headless to true when credentials are present in env", () => {
-    process.env.D2L_USERNAME = "netid";
-    process.env.D2L_PASSWORD = "secretpassword";
-    const config = loadConfig();
-    expect(config.headless).toBe(true);
-  });
-
-  it("defaults headless to true when credentials are in config store", () => {
-    vi.mocked(configStore.configStoreExists).mockReturnValue(true);
-    vi.mocked(configStore.loadConfigStore).mockReturnValue({
-      username: "storeuser",
-      password: "storepassword",
+  it("loads .env before deriving the account path inherited by the auth child", async () => {
+    const root = path.resolve("fixture-sessions");
+    fake.dotenv.mockImplementation(() => {
+      vi.stubEnv("D2L_BASE_URL", "https://school.example/path");
+      vi.stubEnv("D2L_USERNAME", "alice");
+      vi.stubEnv("D2L_SESSION_DIR", root);
+      vi.stubEnv("D2L_HEADLESS", "false");
     });
-    const config = loadConfig();
-    expect(config.headless).toBe(true);
-  });
-
-  it("honors headless: false in config store", () => {
-    vi.mocked(configStore.configStoreExists).mockReturnValue(true);
-    vi.mocked(configStore.loadConfigStore).mockReturnValue({
-      username: "storeuser",
-      password: "storepassword",
-      headless: false,
+    const config = await loadConfig();
+    expect(config).toMatchObject({
+      baseUrl: "https://school.example", username: "alice", password: "native-password",
+      sessionRoot: root, sessionDir: accountSessionDirectory(root, "https://school.example", "alice"), headless: false,
     });
-    const config = loadConfig();
-    expect(config.headless).toBe(false);
+    expect(fake.dotenv).toHaveBeenCalledWith({ quiet: true });
+    expect(fake.password).toHaveBeenCalledWith("https://school.example", "alice", null);
+    expect(fake.migrate).toHaveBeenCalledWith(root);
+    expect(config.legacyBrowserStateMigrated).toBe(true);
   });
 
-  it("allows D2L_HEADLESS=false to override default when credentials are present", () => {
-    process.env.D2L_USERNAME = "netid";
-    process.env.D2L_PASSWORD = "secretpassword";
-    process.env.D2L_HEADLESS = "false";
-    const config = loadConfig();
-    expect(config.headless).toBe(false);
+  it("uses the setup MFA preference when no environment override is present", async () => {
+    fake.store = { baseUrl: "https://school.example", username: "alice", headless: false };
+    expect(await loadConfig()).toMatchObject({ headless: false });
   });
 
-  it("allows D2L_HEADLESS=true even when no credentials are in env", () => {
-    process.env.D2L_HEADLESS = "true";
-    const config = loadConfig();
-    expect(config.headless).toBe(true);
+  it("defaults TU Delft credentials to headless authentication", async () => {
+    vi.stubEnv("D2L_BASE_URL", "https://brightspace.tudelft.nl");
+    vi.stubEnv("D2L_USERNAME", "netid");
+    expect(await loadConfig()).toMatchObject({
+      baseUrl: "https://brightspace.tudelft.nl", username: "netid",
+      password: "native-password", headless: true,
+    });
+  });
+
+  it("rejects credential-bearing URLs before accessing native storage", async () => {
+    vi.stubEnv("D2L_BASE_URL", "https://alice:secret@school.example");
+    await expect(loadConfig()).rejects.toThrow("without embedded credentials");
+    expect(fake.password).not.toHaveBeenCalled();
   });
 });

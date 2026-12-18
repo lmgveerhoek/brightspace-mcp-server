@@ -12,20 +12,32 @@
  *   2. SURFconext (engine.surfconext.nl) proxies to login.tudelft.nl
  *   3. TU Delft IdP shows the NetID + password form (#username / #password /
  *      #submit_button)
- *   4. Optional 2FA: a rotating code from the Microsoft Authenticator app
- *      ("login.tudelft.nl" profile)
- *   5. Optional one-time consent ("share your information with our SSO provider")
- *   6. SURFconext asserts back to Brightspace -> /d2l/home
+ *   4. Optional one-time consent
+ *   5. SURFconext asserts back to Brightspace -> /d2l/home
  *
- * The TOTP code cannot be automated (the user must read it off their phone), so
- * the browser must remain visible (headed). This flow auto-fills credentials and
- * then lets the user type the code and confirm any consent screen.
+ * NetID credentials can complete the usual TU Delft flow headlessly. If an
+ * unexpected MFA prompt appears, a visible sign-in may still be required.
  */
 
 import type { Page } from "playwright";
 import { BrowserAuthError } from "../utils/errors.js";
 import { log } from "../utils/logger.js";
-import type { SSOFlow, SSOFlowConfig } from "./sso-flow.js";
+import type { SSOFlow } from "./sso-flow.js";
+
+interface TUDelftSSOConfig {
+  username?: string;
+  password?: string;
+  baseUrl?: string;
+  headless?: boolean;
+}
+
+export function isTUDelftBrightspace(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "brightspace.tudelft.nl";
+  } catch {
+    return false;
+  }
+}
 
 const MFA_SELECTORS = [
   "input#otp",
@@ -61,12 +73,12 @@ const CONSENT_SELECTORS = [
 ] as const;
 
 export class TudelftSSOFlow implements SSOFlow {
-  private config: SSOFlowConfig;
+  private config: TUDelftSSOConfig;
   private credentialsSubmitted = false;
   private mfaHintLogged = false;
   private manualHintLogged = false;
 
-  constructor(config: SSOFlowConfig) {
+  constructor(config: TUDelftSSOConfig) {
     this.config = config;
   }
 
@@ -95,8 +107,6 @@ export class TudelftSSOFlow implements SSOFlow {
 
       this.resetState();
 
-      // The browser must stay open for the TOTP code the user enters from
-      // their Microsoft Authenticator app.
       const ok = await this.runToHome(page, 300000);
       if (ok) {
         log("INFO", "Login successful - reached Brightspace home");

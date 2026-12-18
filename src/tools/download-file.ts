@@ -9,12 +9,10 @@ import { D2LApiClient, ApiError } from "../api/index.js";
 import { DownloadFileSchema } from "./schemas.js";
 import { toolResponse, sanitizeError, errorResponse } from "./tool-helpers.js";
 import { log } from "../utils/logger.js";
-import {
-  validateDownloadPath,
-  validateFileType,
-  validateContentId,
-  MAX_FILE_SIZE,
-} from "../utils/file-validator.js";
+// Path containment and magic-byte checks belong to secureDownload, which both
+// download paths below go through; importing them here only made it look as
+// though this file validated anything itself.
+import { validateContentId, MAX_FILE_SIZE } from "../utils/file-validator.js";
 import { secureDownload } from "../utils/download-helpers.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -31,7 +29,7 @@ export function registerDownloadFile(
     {
       title: "Download File",
       description:
-        "Download a file from course content or assignment submissions to a local directory. Use this when the user wants to download, save, or get a file from Brightspace course content or dropbox submissions. IMPORTANT: You MUST ask the user where they want to save the file before calling this tool. Never guess or assume a download directory. After identifying the file to download, suggest a clean readable filename to the user (e.g., 'Lecture 7 - Memory Management.pdf' instead of 'L07_CS251_2026SP_v2.pdf') and ask if they'd like to rename it. Pass their preferred name as customFilename, or omit it to keep the original.",
+        "Download a file from course content, assignment submissions, or an announcement's attachments to a local directory. Use this when the user wants to download, save, or get a file from Brightspace course content, dropbox submissions, or an announcement (newsId + fileId, from get_announcements). IMPORTANT: You MUST ask the user where they want to save the file before calling this tool. Never guess or assume a download directory. After identifying the file to download, suggest a clean readable filename to the user (e.g., 'Lecture 7 - Memory Management.pdf' instead of 'L07_CS251_2026SP_v2.pdf') and ask if they'd like to rename it. Pass their preferred name as customFilename, or omit it to keep the original.",
       inputSchema: DownloadFileSchema,
     },
     async (args: any) => {
@@ -39,7 +37,7 @@ export function registerDownloadFile(
         log("DEBUG", "download_file tool called", { args });
 
         // Parse and validate input
-        const { courseId, topicId, folderId, fileId, downloadPath, customFilename } =
+        const { courseId, topicId, folderId, newsId, fileId, downloadPath, customFilename } =
           DownloadFileSchema.parse(args);
 
         // Validate courseId
@@ -92,9 +90,21 @@ export function registerDownloadFile(
             downloadPath,
             customFilename
           );
+        } else if (newsId !== undefined && fileId !== undefined) {
+          // Announcement attachment download
+          validateContentId(newsId);
+          validateContentId(fileId);
+          return await downloadNewsAttachment(
+            apiClient,
+            courseId,
+            newsId,
+            fileId,
+            downloadPath,
+            customFilename
+          );
         } else {
           return errorResponse(
-            "Either topicId (for content files) or both folderId and fileId (for submission files) must be provided"
+            "Either topicId (for content files), both folderId and fileId (for submission files), or both newsId and fileId (for announcement attachments) must be provided"
           );
         }
       } catch (error) {
@@ -191,16 +201,6 @@ export async function checkTopicAvailability(
     }
   } catch (error) {
     log("DEBUG", `Direct topic metadata lookup failed for topic ${topicId}`, error);
-    if (error instanceof ApiError && error.status === 403) {
-      return {
-        success: false,
-        available: false,
-        courseId,
-        topicId,
-        reason: "restricted",
-        message: `Het bestand (topic ID: ${topicId}) is aanwezig op Brightspace, maar is nog niet beschikbaar gesteld door de docent (toegang tot dit onderdeel is afgeschermd).`,
-      };
-    }
   }
 
   // 2. Fallback to Table of Contents (TOC) if direct endpoint fails / returns 404 (common for unreleased topics)
@@ -473,13 +473,29 @@ async function downloadSubmissionFile(
     );
   }
 
-  // Find the file in the submission
-  const submission = submissions[0];
-  const file = submission.Files.find((f) => f.FileId === fileId);
+  // Find the file across every submission.
+  //
+  // A resubmitted assignment answers with one entry per submission, each with
+  // its own Files. Reading submissions[0] alone reported "not found" for a file
+  // the same response had just returned, and the download URL below needs the
+  // id of the submission the file actually belongs to, not the first one's.
+  // Files is absent on a submission with no attachments, so it is not assumed.
+  let submission: DropboxSubmission | undefined;
+  let file: DropboxSubmission["Files"][number] | undefined;
 
-  if (!file) {
+  for (const candidate of submissions) {
+    const match = (candidate.Files ?? []).find((f) => f.FileId === fileId);
+    if (match) {
+      submission = candidate;
+      file = match;
+      break;
+    }
+  }
+
+  if (!submission || !file) {
+    const available = submissions.flatMap((s) => s.Files ?? []);
     return errorResponse(
-      `File ID ${fileId} not found in submission. Available files: ${submission.Files.map((f) => `${f.FileName} (ID: ${f.FileId})`).join(", ")}`
+      `File ID ${fileId} not found in submission. Available files: ${available.map((f) => `${f.FileName} (ID: ${f.FileId})`).join(", ")}`
     );
   }
 
@@ -540,6 +556,104 @@ async function downloadSubmissionFile(
   log(
     "INFO",
     `Submission file downloaded successfully: ${result.path} (${result.size} bytes, ${result.mime})`
+  );
+
+  return toolResponse({
+    success: true,
+    filePath: result.path,
+    fileSize: result.size,
+    mimeType: result.mime,
+    originalFilename,
+    message: `File downloaded successfully to ${result.path}`,
+  });
+}
+
+/**
+ * Download an announcement attachment using newsId + fileId
+ */
+async function downloadNewsAttachment(
+  apiClient: D2LApiClient,
+  courseId: number,
+  newsId: number,
+  fileId: number,
+  downloadPath: string,
+  customFilename?: string
+): Promise<any> {
+  log(
+    "INFO",
+    `Downloading announcement attachment: courseId=${courseId}, newsId=${newsId}, fileId=${fileId}`
+  );
+
+  // The news item lists its attachments, so an unknown fileId can name the
+  // real ones and an oversize file is refused before a byte is fetched.
+  interface NewsItem {
+    Attachments?: Array<{
+      FileId: number;
+      FileName: string;
+      Size: number;
+    }> | null;
+  }
+
+  const newsItem = await apiClient.get<NewsItem>(
+    apiClient.le(courseId, `/news/${newsId}`)
+  );
+  const attachments = newsItem?.Attachments ?? [];
+  const file = attachments.find((f) => f.FileId === fileId);
+
+  if (!file) {
+    return errorResponse(
+      `File ID ${fileId} not found on this announcement. Available files: ${attachments.map((f) => `${f.FileName} (ID: ${f.FileId})`).join(", ")}`
+    );
+  }
+
+  if (file.Size > MAX_FILE_SIZE) {
+    return errorResponse(
+      `File too large (${Math.round(file.Size / 1024 / 1024)}MB). Maximum allowed: ${MAX_FILE_SIZE / 1024 / 1024}MB`
+    );
+  }
+
+  // GET /d2l/api/le/(version)/(orgUnitId)/news/(newsItemId)/attachments/(fileId)
+  const response = await apiClient.getRaw(
+    apiClient.le(courseId, `/news/${newsId}/attachments/${fileId}`)
+  );
+
+  // Check Content-Length BEFORE downloading body (prevent memory exhaustion)
+  const contentLength = parseInt(
+    response.headers.get("Content-Length") ?? "0",
+    10
+  );
+  if (contentLength > MAX_FILE_SIZE) {
+    return errorResponse(
+      `File too large (${Math.round(contentLength / 1024 / 1024)}MB). Maximum allowed: ${MAX_FILE_SIZE / 1024 / 1024}MB`
+    );
+  }
+
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const filename = parseContentDispositionFilename(disposition) ?? file.FileName;
+
+  // Download body as buffer
+  const buffer = Buffer.from(await response.arrayBuffer());
+
+  // Double-check actual size
+  if (buffer.length > MAX_FILE_SIZE) {
+    return errorResponse(
+      `File too large (${Math.round(buffer.length / 1024 / 1024)}MB). Maximum allowed: ${MAX_FILE_SIZE / 1024 / 1024}MB`
+    );
+  }
+
+  const originalFilename = filename;
+  const effectiveFilename = customFilename || filename;
+
+  // Use secureDownload for path traversal prevention, file type validation, and conflict resolution
+  const result = await secureDownload({
+    targetDir: downloadPath,
+    filename: effectiveFilename,
+    data: buffer,
+  });
+
+  log(
+    "INFO",
+    `Announcement attachment downloaded successfully: ${result.path} (${result.size} bytes, ${result.mime})`
   );
 
   return toolResponse({

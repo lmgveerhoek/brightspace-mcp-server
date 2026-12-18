@@ -13,5 +13,7 @@ notes.md
 
 CLAUDE.md
 GEMINI.md
+AGENTS.md
+.gstack/
 .mise.toml
 mise.toml
