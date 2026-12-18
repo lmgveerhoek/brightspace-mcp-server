@@ -95,6 +95,10 @@ Claude Desktop uses a separate configuration, which the setup wizard can update 
 
 </details>
 
+## Servers and Containers
+
+A server or container usually has no desktop keyring. Set `D2L_CREDENTIAL_STORE=env` to read the password from `D2L_PASSWORD` and the session encryption key from `D2L_SESSION_KEY` (64 hex characters, for example from `openssl rand -hex 32`) instead. Nothing is written to a keyring or file; the encrypted browser state in `D2L_SESSION_DIR` stays readable across restarts as long as `D2L_SESSION_KEY` stays the same. Give the rest of the settings as environment variables too: `D2L_BASE_URL`, `D2L_USERNAME`, `D2L_AUTH_PROVIDER` (for example `tudelft`) and `D2L_HEADLESS=true`.
+
 ## Session Expired?
 
 There is nothing to log into first. Ask for your grades and the sign-in happens as part of that request, so the assistant never has to check whether you are authenticated before it can answer. Starting your AI client touches Brightspace not at all: a restart on its own will never set off an MFA prompt.

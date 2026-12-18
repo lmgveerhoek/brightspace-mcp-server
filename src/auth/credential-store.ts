@@ -104,10 +104,47 @@ export function createLinuxCredentialBackend(run: SecretToolRunner = runSecretTo
 
 const linuxCredentialBackend = createLinuxCredentialBackend();
 
+/**
+ * Environment-backed store for servers and containers without a desktop keyring
+ * (D2L_CREDENTIAL_STORE=env). The password comes from D2L_PASSWORD and the
+ * session encryption key from D2L_SESSION_KEY (64 hex characters). Nothing is
+ * written to disk: other writes live in memory for this process only.
+ */
+export function envCredentialStoreEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.D2L_CREDENTIAL_STORE === "env";
+}
+
+export function createEnvCredentialBackend(env: NodeJS.ProcessEnv = process.env): CredentialBackend {
+  const memory = new Map<string, string>();
+  const key = (service: string, account: string) => `${service}\u0000${account}`;
+  return {
+    async getPassword(service, account) {
+      const held = memory.get(key(service, account));
+      if (held !== undefined) return held;
+      if (account.startsWith("password:")) return env.D2L_PASSWORD || null;
+      if (account.startsWith("session-key:")) return env.D2L_SESSION_KEY || null;
+      return null;
+    },
+    async setPassword(service, account, password) {
+      if (account.startsWith("session-key:") && !env.D2L_SESSION_KEY) {
+        throw new NativeCredentialStoreError(
+          "D2L_CREDENTIAL_STORE=env needs D2L_SESSION_KEY (64 hex characters, e.g. `openssl rand -hex 32`) so the saved session stays readable across restarts.",
+        );
+      }
+      memory.set(key(service, account), password);
+    },
+    async deletePassword(service, account) {
+      memory.delete(key(service, account));
+    },
+  };
+}
+
+const envCredentialBackend = createEnvCredentialBackend();
+
 export async function assertNativeCredentialStoreAvailable(platform = process.platform, probe = async () => {
   await linuxCredentialBackend.getPassword("brightspace-mcp-server-availability-probe", "probe");
 }): Promise<void> {
-  if (platform !== "linux") return;
+  if (platform !== "linux" || envCredentialStoreEnabled()) return;
   try {
     await probe();
   } catch (error) {
@@ -128,6 +165,7 @@ async function nativeEntry(service: string, account: string) {
 
 export const nativeCredentialBackend: CredentialBackend = {
   async getPassword(service, account) {
+    if (envCredentialStoreEnabled()) return envCredentialBackend.getPassword(service, account);
     try {
       if (process.platform === "linux") return await linuxCredentialBackend.getPassword(service, account);
       return (await (await nativeEntry(service, account)).getPassword()) ?? null;
@@ -137,6 +175,7 @@ export const nativeCredentialBackend: CredentialBackend = {
     }
   },
   async setPassword(service, account, password) {
+    if (envCredentialStoreEnabled()) return envCredentialBackend.setPassword(service, account, password);
     try {
       if (process.platform === "linux") return await linuxCredentialBackend.setPassword(service, account, password);
       await (await nativeEntry(service, account)).setPassword(password);
@@ -146,6 +185,7 @@ export const nativeCredentialBackend: CredentialBackend = {
     }
   },
   async deletePassword(service, account) {
+    if (envCredentialStoreEnabled()) return envCredentialBackend.deletePassword(service, account);
     try {
       if (process.platform === "linux") return await linuxCredentialBackend.deletePassword(service, account);
       await (await nativeEntry(service, account)).deletePassword();
